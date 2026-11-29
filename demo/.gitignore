@@ -1,0 +1,5 @@
+# local demo artifacts
+.venv/
+output/
+__pycache__/
+*.pth
