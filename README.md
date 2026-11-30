@@ -12,7 +12,7 @@ cd line-extractor
 ```
 
 ### Install dependencies
-We provide an environment.yml file listing the dependences and to create a conda environment. Our model uses Pytorch 1.7.1
+Use the environment.yml file via conda and Pytorch 1.7.1
 
 ```
 conda env create -f environment.yml
