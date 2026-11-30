@@ -4,17 +4,23 @@
 Pipeline
     raster ─▶ ① binarize ─▶ ② despeckle/close ─▶ ③ hatch suppression
            ─▶ ④ skeletonize ─▶ ⑤ graph (endpoints/junction clusters)
-           ─▶ ⑥ spur prune + collinear chain-merge ─▶ ⑦ filters (length/ink)
-           ─▶ ⑧ RDP + line/arc/Bézier fit ─▶ ⑨ order (NN + 2-opt) ─▶ ⑩ SVG
+           ─▶ ⑥ spur prune + collinear chain-merge ─▶ ⑦ gap join across breaks
+           ─▶ ⑧ filters (length/ink) ─▶ ⑨ RDP + line/arc/Bézier fit
+           ─▶ ⑩ order (NN + 2-opt) ─▶ ⑪ SVG
 
 The "Detail" control (0 = coarse, 1 = fine) interpolates every threshold at
 once, so one slider moves you from "a handful of structural contours" to "keep
 the hatching and texture".  Single-line mode chains the surviving strokes into
 one never-lift-the-pen path.
 
+``--lineart`` is a preset for input that is *already* a drawing — a scan or a
+downloaded one-line artwork — rather than the model's render: the texture veto
+would delete the drawing itself, and the length/ink floors would chop it up.
+
 CLI
     python demo/vectorize.py drawing.png -o out.svg --detail 0.35
     python demo/vectorize.py photos/ -o out/ --model --style 2 --single-line
+    python demo/vectorize.py scan.png --lineart --detail 1.0   # already line art
     python demo/vectorize.py drawing.png --debug          # stage overlays
 """
 
@@ -59,6 +65,20 @@ _COARSE = dict(threshold=135, min_stroke_len=40.0, min_area=60, simplify_eps=2.2
                hatch_density=1.4, hatch_coherence=0.55, max_ink=0.060)
 _FINE = dict(threshold=180, min_stroke_len=2.0, min_area=2, simplify_eps=0.40,
              hatch_density=6.0, hatch_coherence=0.90, max_ink=0.400)
+# A preset for input that is *already* a drawing — a scan, a downloaded one-line
+# portrait, an AI line rendering — instead of the model's own render. There the ink
+# is already one stroke thick, so the texture veto (built to strip shading out of
+# generated art) only deletes the drawing, and a high binarisation threshold plus
+# floors near zero are what keep a thin anti-aliased contour from shattering.
+# `detail` still interpolates between the two ends, so the slider keeps working.
+_LINEART_COARSE = dict(threshold=170, min_stroke_len=22.0, min_area=8, simplify_eps=1.20,
+                       hatch_density=99.0, hatch_coherence=0.95, max_ink=0.150)
+# The fine end stops short of zero floors on purpose: measured on a scan-like line
+# drawing, detail=1.0 with a 1.5px floor *lowers* fit (83% against 92% at 0.7), because
+# the surviving specks and 3px stubs cannot be fitted without drift. The useful top of
+# this range is clean-but-complete, not every-pixel.
+_LINEART_FINE = dict(threshold=208, min_stroke_len=4.5, min_area=3, simplify_eps=0.55,
+                     hatch_density=99.0, hatch_coherence=0.95, max_ink=0.900)
 _KEYS = list(_COARSE)
 REF_DIAG = math.hypot(512.0, 512.0)
 # thresholds that are lengths (px) or areas (px^2) and must scale with resolution
@@ -71,6 +91,7 @@ class VectorConfig:
     """Everything tunable. ``None`` means "derive from ``detail``"."""
 
     detail: float = 0.5
+    lineart: bool = False          # preset for input that is already line art
     threshold: int | None = None
     min_stroke_len: float | None = None
     min_area: int | None = None
@@ -79,12 +100,21 @@ class VectorConfig:
     hatch_coherence: float | None = None
     max_ink: float | None = None
 
-    hatch_removal: bool = True
+    hatch_removal: bool | None = None   # None = on, except in the lineart preset
     close_gaps: bool = True
     prune_spurs: bool = True
     merge_collinear: bool = True
     fit_arcs: bool = True
-    max_turn_deg: float = 68.0
+    max_turn_deg: float | None = None
+
+    # re-join stroke ends that a break in the raster separated (see merge_stroke_gaps).
+    # ``None`` means "preset default": line art is thin and full of pen lifts, so it
+    # bridges further and forgives more turn than generated art, where a wrong bridge
+    # welds two nearby contour lines together.
+    merge_gaps: bool = True
+    merge_gap_factor: float | None = None   # in multiples of the measured stroke width
+    merge_turn_deg: float | None = None     # how far from straight-through a join may be
+    merge_kink_factor: float = 0.6          # allowed bend at a join, in stroke widths
 
     single_line: bool = False
     hide_connectors: bool = False
@@ -98,10 +128,11 @@ class VectorConfig:
 
     def resolved(self, shape=None) -> dict:
         t = min(max(float(self.detail), 0.0), 1.0)
+        coarse, fine = (_LINEART_COARSE, _LINEART_FINE) if self.lineart else (_COARSE, _FINE)
         out = {}
         for k in _KEYS:
             v = getattr(self, k)
-            out[k] = v if v is not None else _COARSE[k] + (_FINE[k] - _COARSE[k]) * t
+            out[k] = v if v is not None else coarse[k] + (fine[k] - coarse[k]) * t
         out["detail"] = t
         if shape is not None:  # scale geometric thresholds to this image size
             sf = math.hypot(shape[0], shape[1]) / REF_DIAG
@@ -112,11 +143,27 @@ class VectorConfig:
             out["scale_factor"] = sf
         else:
             out["scale_factor"] = 1.0
-        for k in ("hatch_removal", "close_gaps", "prune_spurs", "merge_collinear",
-                  "fit_arcs", "max_turn_deg", "single_line", "hide_connectors",
+        for k in ("close_gaps", "prune_spurs", "merge_collinear",
+                  "fit_arcs", "single_line", "hide_connectors", "lineart",
+                  "merge_gaps", "merge_kink_factor",
                   "order_strokes", "page", "margin_mm", "stroke_width_mm",
                   "pen_speed_mm_s", "travel_speed_mm_s"):
             out[k] = getattr(self, k)
+        # in a scan or a downloaded one-line drawing the "texture" *is* the drawing,
+        # so the preset skips the detection pass entirely rather than running it and
+        # hoping the thresholds are lax enough
+        out["hatch_removal"] = (bool(self.hatch_removal) if self.hatch_removal is not None
+                                else not self.lineart)
+        # line art crosses its own lines constantly, so it chains through crossings
+        # with a looser turn limit and bridges further across pen lifts; measured on a
+        # scan-like drawing, 3.0x/40deg cut 382 paths to 326 with fit and on-ink flat.
+        out["max_turn_deg"] = (float(self.max_turn_deg) if self.max_turn_deg is not None
+                               else (80.0 if self.lineart else 68.0))
+        out["merge_gap_factor"] = (float(self.merge_gap_factor)
+                                   if self.merge_gap_factor is not None
+                                   else (3.0 if self.lineart else 2.0))
+        out["merge_turn_deg"] = (float(self.merge_turn_deg) if self.merge_turn_deg is not None
+                                 else (40.0 if self.lineart else 35.0))
         return out
 
 
@@ -136,6 +183,8 @@ class VectorResult:
     recall: float = 0.0       # fraction of the ink you can SEE in the source that came back
     ink_weight_mm: float = 0.0  # the drawing's own stroke weight, in mm, for a faithful preview
     hatch_px: int = 0
+    merged_joins: int = 0       # gap joins made by merge_stroke_gaps
+    joins_saved: int = 0        # paths that ceased to exist because of those joins
     stroke_w_px: float = 0.0
     page_mm: tuple = (0.0, 0.0)
     scale_mm_per_px: float = 0.0
@@ -148,6 +197,7 @@ class VectorResult:
         return (
             f"{mode} from {self.n_strokes} strokes · detail={self.params['detail']:.2f} · "
             f"ink={self.ink_px:.1f}% · hatching removed={self.hatch_px}px · "
+            f"gap joins={self.merged_joins} · "
             f"stroke~{self.stroke_w_px:.1f}px · fit={self.fidelity:.0%} on-ink={self.precision:.0%} "
             f"kept={self.retention:.0%} of ink · reproduced={self.recall:.0%} of visible ink · "
             f"path {self.length_mm:.0f}mm + travel {self.travel_mm:.0f}mm · "
@@ -569,6 +619,241 @@ def _walk(nbrs, kinds):
     return edges
 
 
+# ---------------------------------------------------------------- stage 6.5
+def _end_tangent(pts, end, k=6):
+    """Unit vector pointing *out of* a polyline at `end` (0 = first point, -1 = last).
+
+    Measured over the last `k` pixels rather than the single final step, because a
+    skeleton's last step is one pixel long and its direction is mostly staircase
+    noise.
+    """
+    if len(pts) < 2:
+        return None
+    k = max(2, min(k, len(pts) - 1))
+    if end == 0:
+        a, b = pts[0], pts[min(k, len(pts) - 1)]
+    else:
+        a, b = pts[-1], pts[max(0, len(pts) - 1 - k)]
+    return _norm((a[0] - b[0], a[1] - b[1]))
+
+
+def _bridge(p, q):
+    """Fill the pixel gap between two joined ends so the fit sees one polyline."""
+    n = int(round(math.hypot(q[0] - p[0], q[1] - p[1])))
+    if n < 2:
+        return []
+    u = np.linspace(0.0, 1.0, n + 1)[1:-1]
+    return [(float(p[0] + (q[0] - p[0]) * t), float(p[1] + (q[1] - p[1]) * t)) for t in u]
+
+
+_OTHER = {0: -1, -1: 0}
+
+
+def _join_candidates(strokes, cos_limit, gap, crowded=None, kink_limit=1.2):
+    """Scored candidate joins between stroke ends: (score, i, end_i, j, end_j).
+
+    Two filters, and the second is the one that matters. Distance alone would weld
+    every nearby line together — in a hand drawing, features sit a few pixels apart
+    constantly. What makes a join a *continuation* rather than a leap onto the
+    neighbouring line is that the two ends point at each other: for a stroke running
+    straight through the gap the outward tangents are anti-parallel, whereas two
+    parallel strokes have tangents pointing the same way and are rejected.
+    """
+    ends = []
+    for i, s in enumerate(strokes):
+        if s.get("closed") or len(s["pts"]) < 2:
+            continue
+        if crowded is not None and crowded(i):
+            continue
+        for end in (0, -1):
+            t = _end_tangent(s["pts"], end)
+            if t is None:
+                continue
+            x, y = s["pts"][0] if end == 0 else s["pts"][-1]
+            ends.append((float(x), float(y), t[0], t[1], i, end))
+
+    cell = max(1.0, gap)
+    grid: dict[tuple[int, int], list[int]] = {}
+    for k, e in enumerate(ends):
+        grid.setdefault((int(e[0] // cell), int(e[1] // cell)), []).append(k)
+
+    cand, seen = [], set()
+    for k, (x, y, ax, ay, i, ei) in enumerate(ends):
+        cx, cy = int(x // cell), int(y // cell)
+        for gy in (cy - 1, cy, cy + 1):
+            for gx in (cx - 1, cx, cx + 1):
+                for m in grid.get((gx, gy), ()):
+                    if m <= k:
+                        continue
+                    x2, y2, bx, by, j, ej = ends[m]
+                    if i == j:
+                        continue
+                    d = math.hypot(x2 - x, y2 - y)
+                    if d > gap:
+                        continue
+                    straight = -(ax * bx + ay * by)   # 1.0 = perfectly straight through
+                    if straight < cos_limit:
+                        continue
+                    if d > 0.5:
+                        # the bridge itself must run *along* the strokes, not sideways
+                        # across them: matching tangents alone still welds two steep
+                        # neighbouring marks into a zig-zag, because each hop looks
+                        # straight at its own end while the jump is lateral.
+                        ux, uy = (x2 - x) / d, (y2 - y) / d
+                        axn, ayn = _norm((ax - bx, ay - by)) or (0.0, 0.0)
+                        along = abs(ux * axn + uy * ayn)
+                        if along < cos_limit:
+                            continue
+                        straight = 0.5 * (straight + along)
+                    if _kink_deviation(strokes[i]["pts"], ei, strokes[j]["pts"], ej) > kink_limit:
+                        continue
+                    key = (i, ei, j, ej) if i < j else (j, ej, i, ei)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    cand.append((d / gap + (1.0 - straight), i, ei, j, ej))
+    return cand
+
+
+def _kink_deviation(pts_a, end_a, pts_b, end_b, k=8):
+    """How far the two ends bend off a straight line through the join, in pixels.
+
+    Each end is required to lie on one straight line together with its own
+    neighbourhood: take the last `k` pixels of each fragment, stretch a line between
+    the two far points, and measure the worst perpendicular offset. A genuine break in
+    one drawn stroke scores about a pixel; a wrong pairing at a crossing — two marks
+    that merely meet at the same snapped centroid, or meet at 20 degrees — scores
+    several. This is the check that keeps the join list honest, because the tangent
+    test alone cannot see a kink that both sides share.
+    """
+    ka = max(2, min(k, len(pts_a) - 1))
+    kb = max(2, min(k, len(pts_b) - 1))
+    wa = pts_a[:ka] if end_a == 0 else pts_a[-ka:][::-1]   # walk outwards from the join
+    wb = pts_b[:kb] if end_b == 0 else pts_b[-kb:][::-1]
+    p0, p1 = wa[-1], wb[-1]                                # the two far points
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    L = math.hypot(dx, dy)
+    if L < 1e-9:
+        return 0.0
+    worst = 0.0
+    for w in (wa, wb):
+        for x, y in w:
+            worst = max(worst, abs((x - p0[0]) * dy - (y - p0[1]) * dx) / L)
+    return worst
+
+
+def _chain(i, end, strokes, links, consumed):
+    """Points of the chain that starts at stroke `i`, entered at `end`.
+
+    Also returns the *pins*: the midpoints of the bridges that were drawn across
+    gaps. A join is a real corner in the polyline — the pen changes direction there
+    — and the fitter needs to know, or it splines straight across it and loses the
+    ink on both sides.
+    """
+    pts: list = []
+    pins: list = []
+    walked = set()
+    while True:
+        if (i, end) in walked:
+            break
+        walked.add((i, end))
+        s = strokes[i]["pts"]
+        chunk = list(s) if end == 0 else list(reversed(s))
+        if pts:
+            gap = _bridge(pts[-1], chunk[0])
+            # always pin the join, even when the gap was too small to need fill-in
+            # points: the kink is there either way, and an unmarked kink is what the
+            # fitter happily splines across.
+            pins.append(((pts[-1][0] + chunk[0][0]) / 2.0,
+                         (pts[-1][1] + chunk[0][1]) / 2.0))
+            pts += gap
+        pts += chunk if not pts else chunk[1:]
+        consumed.add((i, end))
+        consumed.add((i, _OTHER[end]))
+        nxt = links.get((i, _OTHER[end]))
+        if nxt is None:
+            break
+        i, end = nxt
+    return pts, pins
+
+
+def merge_stroke_gaps(strokes, cfg, stroke_w, passes=4, density=None, baseline=1.0):
+    """Re-join strokes that a break in the *raster* — or a crossing — split in two.
+
+    Tracing stops where the ink stops, so a two-pixel anti-aliased gap or a pen lift
+    turns one drawn stroke into two paths; and because every end that meets a
+    crossing is snapped to that crossing's centroid, two fragments of one contour can
+    end up *exactly* coincident and still be separate paths, which is the confetti
+    that makes traced line art read as broken. Each pass joins the best-scoring pairs
+    of ends (each end is allowed one join, so a stroke can gain at most one neighbour
+    per side) and repeats, because every join creates new ends that can join further.
+
+    Texture is left out of it when ``density`` is given: a fragment sitting well
+    inside a hatched region is not a broken stroke, it is a hatch mark, and welding
+    hatching into chains braids it into a zig-zag that the fitter then cannot follow
+    without drift. A contour merely *crossing* a hatch patch still merges, because the
+    test is on the fragment's own average crowding, generously allowed.
+
+    Returns ``(strokes, n_joins)``.
+    """
+    if not strokes or not cfg.get("merge_gaps", True):
+        return strokes, 0
+    gap = max(2.0, float(cfg["merge_gap_factor"]) * max(1.0, float(stroke_w)))
+    cos_limit = math.cos(math.radians(max(1.0, min(89.0, float(cfg["merge_turn_deg"])))))
+    # a join may not bend the line more than a fraction of a stroke width
+    kink_limit = max(1.0, float(cfg.get("merge_kink_factor", 0.45)) * max(1.0, float(stroke_w)))
+
+    crowded = None
+    if density is not None and cfg.get("hatch_removal", True):
+        cache: dict[int, bool] = {}
+        # the same threshold the texture veto uses: a fragment the veto is going to
+        # delete should never be welded into a chain, because chaining is exactly how
+        # it escapes the veto (its average crowding gets diluted by clean neighbours)
+        limit = max(0.05, float(cfg["hatch_density"])) * max(1e-6, baseline)
+
+        def crowded(i, _c=cache):
+            if i not in _c:
+                _c[i] = _stroke_busyness(strokes[i]["pts"], density) > limit
+            return _c[i]
+
+    total = 0
+    for _ in range(passes):
+        cand = _join_candidates(strokes, cos_limit, gap, crowded, kink_limit)
+        if not cand:
+            break
+        cand.sort()
+        links, taken = {}, set()
+        for _score, i, ei, j, ej in cand:
+            if (i, ei) in taken or (j, ej) in taken:
+                continue
+            taken.add((i, ei))
+            taken.add((j, ej))
+            links[(i, ei)] = (j, ej)
+            links[(j, ej)] = (i, ei)
+        if not links:
+            break
+
+        consumed, out = set(), []
+        for i, s in enumerate(strokes):
+            if (i, 0) in consumed and (i, -1) in consumed:
+                continue
+            # start from a free end so the chain is laid down in draw order;
+            # a fully linked stroke is a ring, and either end will do
+            start = 0 if (i, 0) not in links else (-1 if (i, -1) not in links else 0)
+            pts, pins = _chain(i, start, strokes, links, consumed)
+            if len(pts) < 2:
+                continue
+            slack = max(1.5, 0.6 * stroke_w)
+            ring = (len(pts) > 8 and abs(pts[0][0] - pts[-1][0]) <= slack
+                    and abs(pts[0][1] - pts[-1][1]) <= slack)
+            out.append({"pts": pts, "closed": bool(s.get("closed")) or ring, "pins": pins})
+        strokes, total_joined = out, len(links) // 2
+        total += total_joined
+        if not total_joined:
+            break
+    return strokes, total
+
+
 # ---------------------------------------------------------------- stage 7
 def _stroke_busyness(pts, density) -> float:
     """Mean local ink density sampled along a stroke — its crowding, not its own ink."""
@@ -788,13 +1073,24 @@ def fit_stroke(stroke, cfg) -> list:
     v = [pts[i] for i in verts]
 
     ops = [("M", (v[0][0], v[0][1]))]
-    # split at true corners so straight runs stay lines and curves get splines
-    runs, start = [], 0
+    # split at true corners, and at the bridges that gap-merging drew: a join is a
+    # kink in the polyline, and splining across it drops the ink on both sides
+    splits = set()
     for i in range(1, len(v) - 1):
         a, b, c = v[i - 1], v[i], v[i + 1]
         u, w = _norm((b[0] - a[0], b[1] - a[1])), _norm((c[0] - b[0], c[1] - b[1]))
         if u and w and _cos(u, w) < math.cos(math.radians(50.0)):
-            runs.append(v[start:i + 1]); start = i
+            splits.add(i)
+    for px, py in stroke.get("pins") or ():
+        k = min(range(len(v)), key=lambda j: (v[j][0] - px) ** 2 + (v[j][1] - py) ** 2)
+        if math.hypot(v[k][0] - px, v[k][1] - py) <= max(2.0, 2.0 * cfg["simplify_eps"]):
+            splits.add(k)
+    runs, start = [], 0
+    for i in sorted(splits):
+        if i <= start:
+            continue
+        runs.append(v[start:i + 1])
+        start = i
     runs.append(v[start:])
 
     for run in runs:
@@ -940,9 +1236,9 @@ def build_svg(stroke_ops, bbox, cfg) -> tuple[str, dict]:
         f'<svg xmlns="http://www.w3.org/2000/svg" '
         f'xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" '
         f'width="{_fmt(pw)}mm" height="{_fmt(ph)}mm" viewBox="0 0 {_fmt(pw)} {_fmt(ph)}">\n'
-        f'  <title>Informative Drawings</title>\n'
-        f'  <g id="informative-drawings" inkscape:groupmode="layer" '
-        f'inkscape:label="informative-drawings" fill="none" stroke="#000000" '
+        f'  <title>Linedraw</title>\n'
+        f'  <g id="Linedraw" inkscape:groupmode="layer" '
+        f'inkscape:label="Linedraw" fill="none" stroke="#000000" '
         f'stroke-width="{_fmt(cfg["stroke_width_mm"])}">\n'
     )
     svg = header + "\n".join(paths) + "\n  </g>\n</svg>\n"
@@ -993,13 +1289,15 @@ def vectorize(image: Image.Image, cfg: VectorConfig | None = None, keep_debug: b
 
     strokes, skel, stroke_w = extract_strokes(mask, p)
     art.skeleton = skel
+    strokes, joins = merge_stroke_gaps(strokes, p, stroke_w, density=density, baseline=baseline)
     strokes, total_len = filter_strokes(strokes, density, p, stroke_w, baseline)
     art.strokes = strokes
 
     if not strokes:
         empty, meta = build_svg([], (0, 0, 1, 1), p)
-        return VectorResult(svg=empty, params=p, single_line=p["single_line"], hatch_px=hatch_px,
-                            stroke_w_px=stroke_w, **{k: v for k, v in meta.items()}), art
+        return VectorResult(svg=empty, params=p, single_line=p["single_line"],
+                            hatch_px=hatch_px, merged_joins=joins, stroke_w_px=stroke_w,
+                            **{k: v for k, v in meta.items()}), art
 
     if p["order_strokes"]:
         seq, _ = order_strokes(strokes)
@@ -1053,7 +1351,7 @@ def vectorize(image: Image.Image, cfg: VectorConfig | None = None, keep_debug: b
         travel_mm=travel_mm, fidelity=coverage, precision=precision, retention=retention,
         recall=recall,
         ink_weight_mm=round(stroke_w * meta["scale_mm_per_px"], 3),
-        hatch_px=hatch_px,
+        hatch_px=hatch_px, merged_joins=joins,
         stroke_w_px=stroke_w, page_mm=meta["page_mm"], scale_mm_per_px=meta["scale_mm_per_px"],
         est_minutes=minutes, single_line=p["single_line"], params=p,
     )
@@ -1277,6 +1575,18 @@ def _load_image(path: Path, use_model: bool, style: str, size: int) -> Image.Ima
     return res.drawing
 
 
+def _resample(image: Image.Image, long_side: int) -> Image.Image:
+    """Trace at a chosen size. Below ~384px long side a 1px contour skeletons into
+    dashes, which is why the UI always traces its own larger render."""
+    long_side = int(long_side)
+    w, h = image.size
+    cur = max(w, h)
+    if long_side <= 0 or cur == long_side or cur == 0:
+        return image
+    k = long_side / cur
+    return image.resize((max(1, int(round(w * k))), max(1, int(round(h * k)))), Image.LANCZOS)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Informative Drawings raster -> AxiDraw SVG")
     ap.add_argument("input", help="PNG/JPG file or directory")
@@ -1287,9 +1597,29 @@ def main(argv=None) -> int:
     ap.add_argument("--detail", type=float, default=0.5,
                     help="0 = coarse (few long lines) .. 1 = fine; geometric thresholds "
                          "are quoted for a 512px reference image and auto-scale")
+    ap.add_argument("--lineart", action="store_true",
+                    help="preset for input that is ALREADY a drawing (scan, downloaded "
+                         "one-line art): no hatch removal, a higher binarisation "
+                         "threshold and near-zero floors, so thin ink is kept instead "
+                         "of chopped up. Still respects --detail.")
     ap.add_argument("--single-line", action="store_true", help="one continuous never-lift path")
     ap.add_argument("--hide-connectors", action="store_true", help="in single-line mode use pen-up jumps")
     ap.add_argument("--no-hatch-removal", action="store_true")
+    ap.add_argument("--no-merge-gaps", action="store_true",
+                    help="do not re-join stroke ends separated by a small gap in the raster")
+    ap.add_argument("--merge-gap-factor", type=float, default=None,
+                    help="largest gap to bridge, in multiples of the measured stroke "
+                         "width (default 2.0, or 3.0 with --lineart)")
+    ap.add_argument("--merge-turn-deg", type=float, default=None,
+                    help="how far from straight-through an end-to-end join may be "
+                         "(default 35, or 40 with --lineart)")
+    ap.add_argument("--merge-kink-factor", type=float, default=0.6,
+                    help="how much a join may bend the line, in multiples of the "
+                         "measured stroke width; above ~0.8 the fitter starts to "
+                         "drift off the ink (default 0.6)")
+    ap.add_argument("--trace-resolution", type=int, default=0,
+                    help="resample the image to this long side before tracing "
+                         "(0 = native size; 1024 suits small or thin scans)")
     ap.add_argument("--threshold", type=int, default=None)
     ap.add_argument("--min-stroke-len", type=float, default=None)
     ap.add_argument("--min-area", type=int, default=None)
@@ -1307,12 +1637,15 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     cfg = VectorConfig(
-        detail=args.detail, threshold=args.threshold, min_stroke_len=args.min_stroke_len,
+        detail=args.detail, lineart=args.lineart, threshold=args.threshold,
+        min_stroke_len=args.min_stroke_len,
         min_area=args.min_area, max_ink=args.max_ink, hatch_density=args.hatch_density,
         hatch_coherence=args.hatch_coherence, simplify_eps=args.simplify_eps,
-        hatch_removal=not args.no_hatch_removal, single_line=args.single_line,
+        hatch_removal=False if args.no_hatch_removal else None, single_line=args.single_line,
         hide_connectors=args.hide_connectors, page=args.page, margin_mm=args.margin_mm,
         stroke_width_mm=args.stroke_width_mm, max_turn_deg=args.max_turn_deg,
+        merge_gaps=not args.no_merge_gaps, merge_gap_factor=args.merge_gap_factor,
+        merge_turn_deg=args.merge_turn_deg, merge_kink_factor=args.merge_kink_factor,
     )
 
     src = Path(args.input)
@@ -1333,6 +1666,8 @@ def main(argv=None) -> int:
         out = (out_dir / (f.stem + ".svg")) if out_dir else Path(args.output)
         try:
             image = _load_image(f, args.model, args.style, args.size)
+            if args.trace_resolution and not args.model:
+                image = _resample(image, args.trace_resolution)
             t0 = time.perf_counter()
             result, art = vectorize(image, cfg, keep_debug=args.debug)
             out.parent.mkdir(parents=True, exist_ok=True)

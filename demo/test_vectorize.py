@@ -267,12 +267,105 @@ def test_with_model():
           f"{fine.params['stroke_width_mm']:.2f}mm pen")
 
 
+def broken_lines(w=400, h=200, gap=5, dash=54, width=3):
+    """Long strokes deliberately broken into dashes, as anti-aliasing breaks them.
+
+    This is the input that separates a centreline tracer that *understands* a stroke
+    from one that reports pixels: each row is one drawn line, but the skeleton comes
+    back as five separate fragments per row.
+    """
+    img = Image.new("L", (w, h), 255)
+    d = ImageDraw.Draw(img)
+    for y in (40, 90, 140):
+        x = 30
+        while x + dash < w - 20:
+            d.line([x, y, x + dash, y], fill=0, width=width)
+            x += dash + gap
+    return img
+
+
+def parallel_lines(w=400, h=120, spacing=6, width=3):
+    """Two full-length lines a few pixels apart — what a joining rule must never weld."""
+    img = Image.new("L", (w, h), 255)
+    d = ImageDraw.Draw(img)
+    d.line([40, 50, 360, 50], fill=0, width=width)
+    d.line([40, 50 + spacing, 360, 50 + spacing], fill=0, width=width)
+    return img
+
+
+def test_gap_merging():
+    img = broken_lines()
+    off, _ = V.vectorize(img, V.VectorConfig(detail=0.8, page="fit", merge_gaps=False))
+    on, _ = V.vectorize(img, V.VectorConfig(detail=0.8, page="fit", merge_gaps=True))
+    avg_off = off.length_px / max(1, off.n_paths)
+    avg_on = on.length_px / max(1, on.n_paths)
+    check("gap merging reconnects broken strokes",
+          on.n_paths < 0.6 * off.n_paths and avg_on > 1.5 * avg_off,
+          f"{off.n_paths} -> {on.n_paths} paths, mean stroke {avg_off:.0f}px -> {avg_on:.0f}px")
+    check("gap merging keeps the geometry on the ink",
+          on.fidelity > 0.9 and on.precision > 0.9,
+          f"fit={on.fidelity:.0%} on-ink={on.precision:.0%}")
+    check("gap merging reports the joins it made", on.merged_joins > 0,
+          f"{on.merged_joins} joins")
+
+    par = parallel_lines()
+    p_off, _ = V.vectorize(par, V.VectorConfig(detail=0.9, page="fit", merge_gaps=False))
+    p_on, _ = V.vectorize(par, V.VectorConfig(detail=0.9, page="fit", merge_gaps=True))
+    check("gap merging never welds neighbouring parallel lines",
+          p_on.n_paths >= p_off.n_paths and p_on.precision > 0.9,
+          f"{p_off.n_paths} -> {p_on.n_paths} paths, on-ink={p_on.precision:.0%}")
+
+    # the kink guard is what keeps fidelity: a join that bends the line is a join the
+    # fitter has to drift off, so loosening it must visibly cost fit
+    loose, _ = V.vectorize(broken_lines(gap=6, width=4),
+                           V.VectorConfig(detail=0.9, page="fit", merge_kink_factor=3.0))
+    tight, _ = V.vectorize(broken_lines(gap=6, width=4),
+                           V.VectorConfig(detail=0.9, page="fit", merge_kink_factor=0.6))
+    check("a kinked join costs fidelity, so the limit is enforced",
+          tight.fidelity >= loose.fidelity - 0.02,
+          f"tight fit={tight.fidelity:.0%} vs loose fit={loose.fidelity:.0%}")
+
+
+def test_lineart_preset():
+    cfg = V.VectorConfig(lineart=True).resolved()
+    std = V.VectorConfig().resolved()
+    check("lineart preset skips texture removal altogether",
+          cfg["hatch_removal"] is False and std["hatch_removal"] is True
+          and cfg["hatch_density"] > 50 and std["hatch_density"] < 10,
+          f"hatch_removal {std['hatch_removal']} -> {cfg['hatch_removal']}, "
+          f"hatch_density {std['hatch_density']} -> {cfg['hatch_density']}")
+    check("lineart preset chains through crossings and bridges further",
+          cfg["max_turn_deg"] > std["max_turn_deg"]
+          and cfg["merge_gap_factor"] > std["merge_gap_factor"]
+          and cfg["merge_turn_deg"] > std["merge_turn_deg"],
+          f"turn {std['max_turn_deg']}->{cfg['max_turn_deg']}, "
+          f"gap {std['merge_gap_factor']}x->{cfg['merge_gap_factor']}x, "
+          f"join {std['merge_turn_deg']}deg->{cfg['merge_turn_deg']}deg")
+    over = V.VectorConfig(lineart=True, max_turn_deg=60.0, merge_gap_factor=1.5).resolved()
+    check("explicit flags still win over the preset",
+          over["max_turn_deg"] == 60.0 and over["merge_gap_factor"] == 1.5,
+          f"turn={over['max_turn_deg']} gap={over['merge_gap_factor']}")
+
+    # the point of the preset: a drawing whose own texture the standard mode deletes.
+    # The synthetic drawing's hatch patch is dense enough to trip the veto, and in a
+    # real scan or one-line artwork that patch *is* part of the drawing.
+    img = synthetic()
+    std_r, _ = V.vectorize(img, V.VectorConfig(detail=0.4, page="fit"))
+    la_r, _ = V.vectorize(img, V.VectorConfig(detail=0.4, lineart=True, page="fit"))
+    check("lineart preset keeps ink the standard preset throws away",
+          la_r.recall > 1.3 * std_r.recall and la_r.hatch_px == 0,
+          f"reproduced {std_r.recall:.0%} -> {la_r.recall:.0%}, "
+          f"hatching removed {std_r.hatch_px}px -> {la_r.hatch_px}px")
+
+
 def main() -> int:
     test_svg_shape()
     test_fits_inside_margins()
     test_single_line()
     test_detail_is_monotonic()
     test_tracing_beats_naive_walk()
+    test_gap_merging()
+    test_lineart_preset()
     test_lone_lines_survive()
     test_hatch_is_removed()
     test_ordering_reduces_travel()

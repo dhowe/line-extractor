@@ -37,17 +37,11 @@ from vectorize import PAGES_MM, VectorConfig, vectorize
 
 DEMO_DIR = Path(__file__).resolve().parent
 
-TITLE = "Informative Drawings"
+TITLE = "Linedraw"
 DESCRIPTION = f"""
 ## {TITLE}
 
-Turn a photograph into a clean line drawing, following
-*Learning to generate line drawings that convey geometry and semantics* — Chan, Durand, Isola (CVPR 2022).
-
-[[project page]](https://carolineec.github.io/informative_drawings/) ·
-[[paper]](https://arxiv.org/abs/2203.12691) ·
-[[code]](https://github.com/carolineec/informative-drawings) ·
-[[original Space]](https://huggingface.co/spaces/carolineec/informativedrawings)
+Turn a photograph into a clean line drawing, following this [[paper]](https://arxiv.org/abs/2203.12691)
 
 Upload an image (or click an example), pick a style, and hit **Generate**.
 """
@@ -148,14 +142,14 @@ def predict(
     compare: bool,
     save: bool,
     do_vectorize: bool = False,
-    detail: float = 0.5,
+    detail: float = 1.0,
     single_line: bool = False,
-    vector_size: int = 512,
+    vector_size: int = 1024,
     page: str = "A4 portrait",
     stroke_width_mm: float = 0.35,
     margin_mm: float = 10.0,
     remove_hatch: bool = True,
-    max_turn_deg: float = 68.0,
+    max_turn_deg: float = 89.0,
     preview_weight: str = MATCH_INK,
 ):
     """Run the generator (and optionally the AxiDraw vectorizer) for the UI."""
@@ -238,7 +232,7 @@ def _seed_preview() -> str:
     try:
         from PIL import Image
         _, vec, _ms = make_svg(Image.open(EXAMPLE_IMAGES[0]), DEFAULT_STYLE, DEFAULT_CROP,
-                               1.0, 512, 0.5, False, "A4 portrait", 0.35, 10.0, True, 68.0)
+                               1.0, 1024, 1.0, False, "A4 portrait", 0.35, 10.0, True, 89.0)
         return svg_preview_html(vec, "A4 portrait")
     except Exception as exc:  # never let a preview break the app
         print(f"[demo] preview seed skipped: {exc}", flush=True)
@@ -251,6 +245,7 @@ def build_ui() -> gr.Blocks:
 
         with gr.Row():
             with gr.Column(scale=1):
+                run = gr.Button("Generate", variant="primary")
                 inp_image = gr.Image(label="Input", type="pil", sources=["upload"], height=320)
                 inp_style = gr.Radio(list(STYLES), value=DEFAULT_STYLE, label="Style")
                 inp_crop = gr.Radio(CROP_MODES, value=DEFAULT_CROP, label="Resize")
@@ -263,15 +258,15 @@ def build_ui() -> gr.Blocks:
                     inp_save = gr.Checkbox(label="Save to demo/output", value=False)
 
                 with gr.Accordion("AxiDraw vector (SVG paths)", open=True):
-                    v_enable = gr.Checkbox(label="Vectorize for AxiDraw", value=True,
+                    v_enable = gr.Checkbox(label="Vectorize for AxiDraw", value=False,
                                           info="centerline paths, 1 user unit = 1 mm")
-                    v_detail = gr.Slider(0.0, 1.0, value=0.5, step=0.05, label="Detail",
+                    v_detail = gr.Slider(0.0, 1.0, value=1.0, step=0.05, label="Detail",
                                          info="coarse = few long hand-drawn lines, "
                                               "fine = keep hatching and small marks")
                     v_single = gr.Checkbox(label="Single continuous line",
                                            value=False,
                                            info="one path, pen never lifts (connectors are drawn)")
-                    v_size = gr.Slider(384, 1024, value=512, step=64, label="Trace resolution",
+                    v_size = gr.Slider(384, 1024, value=1024, step=64, label="Trace resolution",
                                        info="SVGs are traced from a separate render; 256 is too coarse")
                     v_page = gr.Dropdown(list(PAGES_MM) + ["fit"], value="A4 portrait", label="Page")
                     with gr.Row():
@@ -279,10 +274,8 @@ def build_ui() -> gr.Blocks:
                         v_margin = gr.Number(value=10.0, precision=1, label="Margin (mm)")
                     with gr.Row():
                         v_hatch = gr.Checkbox(label="Suppress hatching", value=True)
-                        v_turn = gr.Slider(30.0, 89.0, value=68.0, step=1.0, label="Max turn (deg)",
+                        v_turn = gr.Slider(30.0, 89.0, value=89.0, step=1.0, label="Max turn (deg)",
                                            info="how sharply a line may bend at a crossing and still continue")
-
-                run = gr.Button("Generate", variant="primary")
 
             with gr.Column(scale=2):
                 out_drawing = gr.Image(label="Line drawing", type="pil")

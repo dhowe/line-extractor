@@ -1,32 +1,12 @@
-# Informative Drawings — local demo
+# Hand-drawn Line Extraction
 
-A recreation of the [Hugging Face Space](https://huggingface.co/spaces/carolineec/informativedrawings)
-for **Informative Drawings** — *Learning to generate line drawings that convey geometry and
-semantics* (Chan, Durand, Isola, CVPR 2022). Upload a photo, get a sketch-style line drawing.
-
-| | |
-|---|---|
-| Project page | https://carolineec.github.io/informative_drawings/ |
-| Paper | https://arxiv.org/abs/2203.12691 |
-| Code | https://github.com/carolineec/informative-drawings |
-| Original Space | https://huggingface.co/spaces/carolineec/informativedrawings |
+Adapted from the paper: https://arxiv.org/abs/2203.12691 
 
 ## Quick start
 
 ```bash
-bash demo/setup.sh                      # venv + deps + weights + smoke test
+bash demo/setup.sh                      # venv/deps/weights/tests
 demo/.venv/bin/python demo/app.py       # http://127.0.0.1:7860
-```
-
-`setup.sh` uses [uv](https://docs.astral.sh/uv/) when available (much faster) and falls back to
-`python3 -m venv`. It downloads the two 17 MB generator checkpoints used by the original Space
-into `demo/weights/` (gitignored).
-
-Already have a Python environment? Then just:
-
-```bash
-pip install -r demo/requirements.txt
-python demo/app.py
 ```
 
 ## Options
@@ -37,11 +17,10 @@ python demo/app.py --help
 --weights DIR     directory with model.pth / model2.pth   (default demo/weights)
 --device DEVICE   auto | cpu | mps | cuda                 (default auto: cuda > mps > cpu)
 --no-preload      load checkpoints lazily on first request instead of at startup
---share           expose a public gradio.live URL
 --server-name, --port, --quiet
 ```
 
-## What you get in the UI
+## UI
 
 | Control | Effect |
 |---|---|
@@ -84,8 +63,8 @@ Detail 0.15 / 0.60 / 0.95        0.12 / 0.34 / 0.82 s   → 22 / 172 / 394 paths
 page A4 → A3 → fit               0.18 / 0.22 s
 ```
 
-A `.svg` download sits under the preview, and turning *Vectorize for AxiDraw* off hides the
-whole vector output.
+A `.svg` download sits under the preview, and turning *Vectorize for AxiDraw* off (the
+default) hides the whole vector output.
 
 From the command line:
 
@@ -93,7 +72,7 @@ From the command line:
 |---|---|
 | **Detail** | `0` = a few long hand-drawn lines, `1` = keep hatching and small marks. Drives stroke-length floor, texture suppression, simplification and an ink budget together; geometric thresholds are quoted for a 512px reference and auto-scale, so `0.3` means the same thing at any size. |
 | **Single continuous line** | one `<path>`, pen never lifts. Travel between features is *drawn*, the classic one-line-drawing look. `--hide-connectors` makes them pen-up jumps instead. |
-| **Trace resolution** | the SVG is traced from its own render (default 512). Below ~384 the strokes are 1-2px and the skeleton shatters — do not trace at 256. |
+| **Trace resolution** | the SVG is traced from its own render (default 1024). Below ~384 the strokes are 1-2px and the skeleton shatters — do not trace at 256. |
 | **Suppress hatching** | removes shading texture *before* skeletonizing. Essential: while hatching is in the mask every crossing is a junction and long contours arrive as confetti. |
 | **Max turn (deg)** | how sharply a line may bend at a crossing and still be treated as the same stroke. Lower = only near-straight continuation. |
 | **Page / Margin / Stroke width** | A4/A3/Letter in both orientations, or `fit` for a page sized to the art. Stroke width is mm; 0.35 prints a normal fineliner. |
@@ -121,7 +100,7 @@ structural contour is the heavier line.
 
 ### What the numbers mean
 
-Every conversion prints a scorecard:
+Each conversion prints a scorecard:
 
 ```
 drawing.png -> drawing.svg   466 stroke paths from 466 strokes · detail=1.00 · ink=15.0% ·

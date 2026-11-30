@@ -1,15 +1,14 @@
-# Informative Drawings: Learning to generate line drawings that convey geometry and semantics
+# Hand-drawn Line Extraction
 
-### [[project page]](https://carolineec.github.io/informative_drawings/) [[paper]](https://arxiv.org/abs/2203.12691) [[video]](TODO) [[demo]](https://huggingface.co/spaces/carolineec/informativedrawings)
-
+Adapted from the paper: https://arxiv.org/abs/2203.12691 
 
 ## Setup
 
 ### Clone this repository
 
 ```
-git clone https://github.com/carolineec/informative-drawings.git
-cd informative-drawings
+git clone https://github.com/dhowe/line-extractor
+cd line-extractor
 ```
 
 ### Install dependencies
