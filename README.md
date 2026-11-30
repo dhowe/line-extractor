@@ -1,6 +1,6 @@
 # Hand-drawn Line Extraction
 
-Adapted from the paper: https://arxiv.org/abs/2203.12691 
+Adapted from this [paper](https://arxiv.org/abs/2203.12691) and this [repo](https://github.com/carolineec/informative-drawings)
 
 ## Setup
 
@@ -42,9 +42,9 @@ python test.py --name anime_style --dataroot examples/test
 
 Results will be saved to the `results` directory by default. You can change the save location by specifying the file path with `--results_dir`. 
 
-### Interactive demo
+### Demo
 
-A local Gradio web demo (a recreation of the [Hugging Face Space](https://huggingface.co/spaces/carolineec/informativedrawings)) lives in [`demo/`](demo). It needs only the two generator checkpoints from the Space, not the training-only `feats2Geom`/CLIP networks.
+A local web demo lives in [`demo/`](demo). It needs only the two generator checkpoints from the Space, not the training-only `feats2Geom`/CLIP networks.
 
 ```
 bash demo/setup.sh                      # venv + deps + weight download + smoke test
@@ -64,7 +64,7 @@ style comparison, vector controls) and how the pieces fit together.
 
 ## Training
 
-We provide a pre-trained network for mapping ImageNet features into depth images [here](https://drive.google.com/file/d/1Ov1BNue74Yu-57X2rpdjqZy0o-fnFoly/view?usp=sharing). Place the pre-trained features to depth network in the `./checkpoints/feats2Geom` folder.
+Uses a pre-trained network for mapping ImageNet features into depth images [here](https://drive.google.com/file/d/1Ov1BNue74Yu-57X2rpdjqZy0o-fnFoly/view?usp=sharing). Place the pre-trained features to depth network in the `./checkpoints/feats2Geom` folder.
 
 ```
 cd checkpoints/feats2Geom
@@ -84,7 +84,7 @@ Replace the example data `examples/train/photos`, `examples/train/depthmaps`, an
 
 Because the model can start making grayscale photos after some training, it is recommended to save model checkpoints frequently by adding the flag `--save_epoch_freq 1`.
 
-### Depth Maps
+### Depth-maps
 
 For training, geometry supervision requires depth maps for the dataset of photographs. To produce psuedo-ground truth depth maps we rely on a pretrained model from [Boosting Monocular Depth Estimation Models to High-Resolution via Content-Adaptive Multi-Resolution Merging](http://yaksoy.github.io/highresdepth/).
 
